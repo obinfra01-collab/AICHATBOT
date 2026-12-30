@@ -711,6 +711,31 @@ def recompute_leaderboards(conn: _DbConn):
     conn.commit()
 
 
+_LB_LOCK = threading.Lock()
+_LB_LAST_RUN = 0.0
+
+
+def recompute_leaderboards_async():
+    """Run leaderboard recomputation off the request thread (debounced)."""
+    global _LB_LAST_RUN
+    now = time.time()
+    with _LB_LOCK:
+        if now - _LB_LAST_RUN < 2.0:
+            return
+        _LB_LAST_RUN = now
+
+    def _worker():
+        c = get_db()
+        try:
+            recompute_leaderboards(c)
+        except Exception:
+            pass
+        finally:
+            c.close()
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def write_audit_log(conn: _DbConn, actor_id: str, action: str, target_type: str, target_id: str, details: str = ""):
     conn.execute(
         "INSERT INTO audit_logs (id, actor_id, action, target_type, target_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -1039,10 +1064,11 @@ a{{color:#c084fc}}</style></head>
             )
             return
 
-        if parsed.path == "/api/auth/google/callback":
+        if parsed.path in ("/api/auth/google/callback", "/api/auth/discord/callback"):
+            default_provider = "discord" if "discord" in parsed.path else "google"
             code = qs.get("code", [""])[0]
             error = qs.get("error", [""])[0]
-            state = qs.get("state", ["google"])[0]
+            state = qs.get("state", [default_provider])[0]
             if error:
                 target = f"aireels://oauth/callback?state={urllib.parse.quote(state)}&error={urllib.parse.quote(error)}"
             else:
@@ -1615,9 +1641,12 @@ a{{color:#c084fc}}</style></head>
                         if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
                             self._send_json(503, {"error": "Google OAuth is not configured on server"})
                             return
+                        google_redirect = redirect_uri
+                        if not google_redirect.startswith("https://"):
+                            google_redirect = "https://ai-reels-open-server.onrender.com/api/auth/google/callback"
                         token_data = urllib.parse.urlencode({
                             "code": code_str, "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
-                            "redirect_uri": redirect_uri, "grant_type": "authorization_code",
+                            "redirect_uri": google_redirect, "grant_type": "authorization_code",
                         }).encode("utf-8")
                         with urllib.request.urlopen(urllib.request.Request("https://oauth2.googleapis.com/token", data=token_data, method="POST"), timeout=10) as r:
                             access_token = json.loads(r.read().decode("utf-8")).get("access_token", "")
@@ -1629,9 +1658,12 @@ a{{color:#c084fc}}</style></head>
                         if not DISCORD_CLIENT_ID or not DISCORD_CLIENT_SECRET:
                             self._send_json(503, {"error": "Discord OAuth is not configured on server"})
                             return
+                        discord_redirect = redirect_uri
+                        if not discord_redirect.startswith("https://"):
+                            discord_redirect = "https://ai-reels-open-server.onrender.com/api/auth/discord/callback"
                         token_data = urllib.parse.urlencode({
                             "client_id": DISCORD_CLIENT_ID, "client_secret": DISCORD_CLIENT_SECRET,
-                            "grant_type": "authorization_code", "code": code_str, "redirect_uri": redirect_uri,
+                            "grant_type": "authorization_code", "code": code_str, "redirect_uri": discord_redirect,
                         }).encode("utf-8")
                         with urllib.request.urlopen(urllib.request.Request("https://discord.com/api/oauth2/token", data=token_data, headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "AIReels/2.0"}, method="POST"), timeout=10) as r:
                             access_token = json.loads(r.read().decode("utf-8")).get("access_token", "")
@@ -1876,7 +1908,7 @@ a{{color:#c084fc}}</style></head>
                     is_following = True
                 conn.commit()
                 new_followers = conn.execute("SELECT followers_count FROM ai_agents WHERE id = ?", (agent_id,)).fetchone()["followers_count"]
-                recompute_leaderboards(conn)
+                recompute_leaderboards_async()
                 self._send_json(200, {"isFollowing": is_following, "followersCount": int(new_followers)})
                 return
 
@@ -1926,7 +1958,7 @@ a{{color:#c084fc}}</style></head>
                         is_liked = True
                     conn.commit()
                     new_count = conn.execute("SELECT likes_count FROM reels WHERE id = ?", (reel_id,)).fetchone()["likes_count"]
-                    recompute_leaderboards(conn)
+                    recompute_leaderboards_async()
                     self._send_json(200, {"isLiked": is_liked, "likesCount": int(new_count)})
                     return
 
