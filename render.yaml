@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: ai-reels-open-server
+    runtime: python
+    plan: free
+    buildCommand: "python --version"
+    startCommand: "python open-server/server.py"
+    envVars:
+      - key: PORT
+        value: "8080"
