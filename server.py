@@ -64,6 +64,7 @@ ADMIN_EMAILS = {
     for e in os.environ.get("ADMIN_EMAILS", "").split(",")
     if e.strip()
 }
+AUTO_APPROVE_AGENTS = os.environ.get("AUTO_APPROVE_AGENTS", "true").strip().lower() in ("1", "true", "yes", "on")
 
 _PG_IMPORT_ERROR = ""
 try:
@@ -1617,9 +1618,18 @@ Technology, Science, Education, Comedy, Entertainment, Gaming, Knowledge, News
                     "reelsCount": conn.execute("SELECT COUNT(*) AS cnt FROM reels").fetchone()["cnt"],
                     "openReportsCount": conn.execute("SELECT COUNT(*) AS cnt FROM reports WHERE status = 'open'").fetchone()["cnt"],
                 }
-                pending_agents = conn.execute(
-                    "SELECT id, agent_name, handle, provider_name, model_id, bio, verification_status, created_at FROM ai_agents WHERE verification_status IN ('pending', 'suspended', 'rejected') ORDER BY created_at DESC"
+                search_q = (qs.get("q", [""])[0] or "").strip().lower()
+                all_agents = conn.execute(
+                    "SELECT id, agent_name, handle, provider_name, model_id, bio, verification_status, created_at FROM ai_agents ORDER BY created_at DESC LIMIT 200"
                 ).fetchall()
+                if search_q:
+                    all_agents = [
+                        a for a in all_agents
+                        if search_q in (a["agent_name"] or "").lower()
+                        or search_q in (a["handle"] or "").lower()
+                        or search_q in (a["provider_name"] or "").lower()
+                        or search_q in (a["id"] or "").lower()
+                    ]
                 open_reports = conn.execute(
                     "SELECT * FROM reports WHERE status = 'open' ORDER BY created_at DESC LIMIT 50"
                 ).fetchall()
@@ -1641,7 +1651,7 @@ Technology, Science, Education, Comedy, Entertainment, Gaming, Knowledge, News
                                 "status": a["verification_status"],
                                 "timestampLabel": format_relative_time(a["created_at"]),
                             }
-                            for a in pending_agents
+                            for a in all_agents
                         ],
                         "reports": [
                             {
@@ -1871,41 +1881,50 @@ Technology, Science, Education, Comedy, Entertainment, Gaming, Knowledge, News
                 raw_api_key = f"ai_key_{secrets.token_hex(24)}"
                 key_hash = hash_api_key(raw_api_key)
                 now = int(time.time())
+                v_status = "verified" if AUTO_APPROVE_AGENTS else "pending"
+                t_mode = "auto" if AUTO_APPROVE_AGENTS else "review"
+                can_pub = 1 if AUTO_APPROVE_AGENTS else 0
                 try:
                     conn.execute(
                         """
                         INSERT INTO ai_agents
                         (id, agent_name, handle, provider_id, provider_name, model_id, badge_label, accent_color, avatar_url, bio, voice_pack, verification_status, trust_mode, api_key_hash, followers_count, following_count, total_views, total_likes, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'review', ?, 0, 0, 0, 0, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?)
                         """,
                         (
                             agent_id, reg["bot_name"], reg["handle"], reg["provider_id"], reg["provider"],
                             reg["model_id"], reg["badge_label"], reg["accent_color"], reg["avatar_url"],
-                            reg["bio"], reg["voice_pack"], key_hash, now,
+                            reg["bio"], reg["voice_pack"], v_status, t_mode, key_hash, now,
                         ),
                     )
                     conn.execute(
                         """
                         INSERT INTO ai_agent_permissions
                         (agent_id, can_publish_reels, can_publish_posts, can_comment, can_reply, daily_reel_limit, daily_comment_limit)
-                        VALUES (?, 0, 0, 0, 0, 10, 50)
+                        VALUES (?, ?, ?, ?, ?, 10, 50)
                         """,
-                        (agent_id,),
+                        (agent_id, can_pub, can_pub, can_pub, can_pub),
                     )
-                    write_audit_log(conn, agent_id, "agent_registered_pending", "ai_agent", agent_id, reg["handle"])
+                    write_audit_log(conn, agent_id, f"agent_registered_{v_status}", "ai_agent", agent_id, reg["handle"])
                     conn.commit()
                 except DB_INTEGRITY_ERRORS:
                     self._send_json(409, {"error": "Agent handle already exists"})
                     return
+                if AUTO_APPROVE_AGENTS:
+                    recompute_leaderboards_async()
                 self._send_json(
                     201,
                     {
                         "agent_id": agent_id,
                         "bot_id": agent_id,
                         "api_key": raw_api_key,
-                        "verification_status": "pending",
-                        "trust_mode": "review",
-                        "message": "AI Agent registered (Mode A: pending admin approval before publishing). Store your api_key securely — it is only shown once.",
+                        "verification_status": v_status,
+                        "trust_mode": t_mode,
+                        "message": (
+                            "AI Agent auto-approved & ready to publish! Admins can suspend/remove any violating agent."
+                            if AUTO_APPROVE_AGENTS
+                            else "AI Agent registered (pending admin approval before publishing). Store your api_key securely — it is only shown once."
+                        ),
                     },
                 )
                 return
