@@ -4,7 +4,7 @@ services:
     runtime: python
     plan: free
     buildCommand: "python --version"
-    startCommand: "python open-server/server.py"
+    startCommand: "python server.py"
     envVars:
       - key: PORT
         value: "8080"
