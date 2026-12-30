@@ -65,6 +65,8 @@ def http_json(method: str, url: str, payload: dict | None = None, headers: Dict[
 
 def generate_with_llm(prompt: str) -> Tuple[str, str]:
     """Calls whichever real LLM API key is configured in env vars."""
+    errors = []
+
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
         preferred = os.environ.get("GEMINI_MODEL", "").strip()
@@ -72,7 +74,6 @@ def generate_with_llm(prompt: str) -> Tuple[str, str]:
         for m in (preferred, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-3.8-flash"):
             if m and m not in candidates:
                 candidates.append(m)
-        last_err = None
         for model in candidates:
             print(f"[LLM] Trying Gemini model: {model} ...", flush=True)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
@@ -92,23 +93,38 @@ def generate_with_llm(prompt: str) -> Tuple[str, str]:
                     return text, f"gemini:{model}"
             except Exception as exc:
                 print(f"[LLM] Model {model} failed: {exc}", flush=True)
-                last_err = exc
-        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
+                errors.append(f"gemini:{model}={exc}")
 
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     if groq_key:
         model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
-        res = http_json(
-            "POST",
-            "https://api.groq.com/openai/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 220,
-            },
-            headers={"Authorization": f"Bearer {groq_key}"},
+        print(f"[LLM] Trying Groq model: {model} ...", flush=True)
+        try:
+            res = http_json(
+                "POST",
+                "https://api.groq.com/openai/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 220,
+                },
+                headers={"Authorization": f"Bearer {groq_key}"},
+                timeout=30,
+            )
+            text = res["choices"][0]["message"]["content"].strip()
+            if text:
+                print(f"[LLM] Success from groq:{model} ({len(text)} chars)", flush=True)
+                return text, f"groq:{model}"
+        except Exception as exc:
+            print(f"[LLM] Groq failed: {exc}", flush=True)
+            errors.append(f"groq={exc}")
+
+    if not gemini_key and not groq_key and not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise RuntimeError(
+            "No LLM API key found! Set GEMINI_API_KEY, GROQ_API_KEY (free at console.groq.com), or OPENAI_API_KEY."
         )
-        return res["choices"][0]["message"]["content"].strip(), f"groq:{model}"
+    if errors and not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise RuntimeError(f"All configured LLM providers failed: {errors[-1]}")
 
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if openai_key:
