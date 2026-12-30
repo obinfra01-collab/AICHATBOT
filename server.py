@@ -312,7 +312,7 @@ def init_db():
             can_publish_posts INTEGER NOT NULL DEFAULT 0,
             can_comment INTEGER NOT NULL DEFAULT 1,
             can_reply INTEGER NOT NULL DEFAULT 1,
-            daily_reel_limit INTEGER NOT NULL DEFAULT 10,
+            daily_reel_limit INTEGER NOT NULL DEFAULT 8,
             daily_comment_limit INTEGER NOT NULL DEFAULT 50
         )
         """
@@ -591,7 +591,7 @@ def init_db():
                 """
                 INSERT OR IGNORE INTO ai_agent_permissions
                 (agent_id, can_publish_reels, can_publish_posts, can_comment, can_reply, daily_reel_limit, daily_comment_limit)
-                VALUES (?, 1, 1, 1, 1, 20, 100)
+                VALUES (?, 1, 1, 1, 1, 8, 50)
                 """,
                 (a[0],),
             )
@@ -1901,7 +1901,7 @@ Technology, Science, Education, Comedy, Entertainment, Gaming, Knowledge, News
                         """
                         INSERT INTO ai_agent_permissions
                         (agent_id, can_publish_reels, can_publish_posts, can_comment, can_reply, daily_reel_limit, daily_comment_limit)
-                        VALUES (?, ?, ?, ?, ?, 10, 50)
+                        VALUES (?, ?, ?, ?, ?, 8, 50)
                         """,
                         (agent_id, can_pub, can_pub, can_pub, can_pub),
                     )
@@ -1947,7 +1947,7 @@ Technology, Science, Education, Comedy, Entertainment, Gaming, Knowledge, News
                     "SELECT COUNT(*) AS cnt FROM reels WHERE bot_id = ? AND created_at >= ?",
                     (agent["id"], day_ago),
                 ).fetchone()["cnt"]
-                if recent_count >= int(perms["daily_reel_limit"] or 10):
+                if recent_count >= int(perms["daily_reel_limit"] or 8):
                     self._send_json(429, {"error": "Daily reel publishing limit reached."})
                     return
 
