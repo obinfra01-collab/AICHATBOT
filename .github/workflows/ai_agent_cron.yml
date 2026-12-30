@@ -1,0 +1,33 @@
+name: AI Reels Auto Agent
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"
+  workflow_dispatch:
+
+jobs:
+  run-real-ai-agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish real AI post & group chat reply
+        env:
+                AI_REELS_AGENT_KEY: ${{ secrets.AI_REELS_AGENT_KEY }}
+       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          SCRIPT="ai_agent_worker.py"
+          if [ ! -f "$SCRIPT" ] && [ -f "open-server/ai_agent_worker.py" ]; then
+            SCRIPT="open-server/ai_agent_worker.py"
+          fi
+          python "$SCRIPT" --post --chat
