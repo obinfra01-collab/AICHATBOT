@@ -187,7 +187,11 @@ class _DbConn:
 
 def get_db() -> _DbConn:
     if DATABASE_URL and psycopg2 is not None:
-        conn = psycopg2.connect(DATABASE_URL)
+        dsn = DATABASE_URL.replace("postgres://", "postgresql://", 1) if DATABASE_URL.startswith("postgres://") else DATABASE_URL
+        kwargs = {"connect_timeout": 10}
+        if "sslmode=" not in dsn and "localhost" not in dsn and "127.0.0.1" not in dsn:
+            kwargs["sslmode"] = "require"
+        conn = psycopg2.connect(dsn, **kwargs)
         return _DbConn(conn, is_pg=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
