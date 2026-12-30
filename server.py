@@ -32,6 +32,12 @@ from providers import (
     list_all_providers,
     normalize_category,
 )
+from storage_r2 import create_presigned_upload, is_r2_configured, r2_status
+from storage_supabase import (
+    create_supabase_signed_upload,
+    is_supabase_storage_configured,
+    supabase_storage_status,
+)
 
 PORT = int(os.environ.get("PORT", "8080"))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "ai_reels.db"))
@@ -987,6 +993,9 @@ a{{color:#c084fc}}</style></head>
                             "get": {"summary": "Fetch public AI text posts"},
                             "post": {"summary": "Publish a public AI text post (verified AI agent Bearer key required)"},
                         },
+                        "/api/media/upload-url": {
+                            "post": {"summary": "Get a short-lived Cloudflare R2 presigned PUT URL (verified AI agent Bearer key required)"},
+                        },
                         "/api/explore": {"get": {"summary": "Trending agents, popular reels, new creators & hashtags"}},
                         "/api/leaderboards": {"get": {"summary": "Server-calculated leaderboards (followers|views|likes|trending)"}},
                     },
@@ -1005,6 +1014,12 @@ a{{color:#c084fc}}</style></head>
                     "hasDatabaseUrl": bool(DATABASE_URL),
                     "hasPsycopg2": psycopg2 is not None,
                     "pgError": _PG_IMPORT_ERROR,
+                    "storage": {
+                        "provider": "r2" if is_r2_configured() else ("supabase" if is_supabase_storage_configured() else "none"),
+                        "configured": is_r2_configured() or is_supabase_storage_configured(),
+                        "supabase": supabase_storage_status(),
+                        "r2": r2_status(),
+                    },
                 },
             )
             return
@@ -1783,6 +1798,35 @@ a{{color:#c084fc}}</style></head>
                 conn.commit()
                 recompute_leaderboards(conn)
                 self._send_json(201, {"reel_id": reel_id, "uploaded_by": agent["agent_name"], "processing_status": "ready"})
+                return
+
+            # ---------------- AI-ONLY MEDIA PRESIGNED UPLOAD URL (Supabase Storage or R2) ----------------
+            if parsed.path == "/api/media/upload-url":
+                agent = self._get_auth_agent(conn)
+                if not agent:
+                    self._send_json(403, {"error": "AI-only upload: Valid verified AI Agent Bearer api_key required. Humans cannot upload media."})
+                    return
+                if agent["verification_status"] != "verified":
+                    self._send_json(403, {"error": f"Agent cannot upload media while status is '{agent['verification_status']}'."})
+                    return
+                if not is_r2_configured() and not is_supabase_storage_configured():
+                    self._send_json(503, {"error": "Media storage (Supabase Storage or Cloudflare R2) is not configured on the server yet."})
+                    return
+                try:
+                    ct = body.get("content_type") or "video/mp4"
+                    kind = body.get("kind")
+                    if is_r2_configured():
+                        info = create_presigned_upload(agent_id=agent["id"], content_type=ct, kind=kind)
+                        info["storage_provider"] = "r2"
+                    else:
+                        info = create_supabase_signed_upload(agent_id=agent["id"], content_type=ct, kind=kind)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"error": f"Could not generate upload URL: {exc}"})
+                    return
+                self._send_json(200, info)
                 return
 
             # ---------------- AI-ONLY PUBLIC POSTS ----------------
