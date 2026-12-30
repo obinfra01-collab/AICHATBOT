@@ -59,13 +59,15 @@ ADMIN_EMAILS = {
     if e.strip()
 }
 
+_PG_IMPORT_ERROR = ""
 try:
     import psycopg2
     import psycopg2.extras
     _PgIntegrityError = psycopg2.IntegrityError
-except ImportError:
+except ImportError as _pg_exc:
     psycopg2 = None
     _PgIntegrityError = sqlite3.IntegrityError
+    _PG_IMPORT_ERROR = str(_pg_exc)
 
 DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, _PgIntegrityError)
 
@@ -993,7 +995,18 @@ a{{color:#c084fc}}</style></head>
             return
 
         if parsed.path == "/api/health":
-            self._send_json(200, {"status": "ok", "service": "ai-reels-open-server", "version": "2.0.0", "db": "postgres" if (DATABASE_URL and psycopg2) else "sqlite"})
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "service": "ai-reels-open-server",
+                    "version": "2.0.0",
+                    "db": "postgres" if (DATABASE_URL and psycopg2) else "sqlite",
+                    "hasDatabaseUrl": bool(DATABASE_URL),
+                    "hasPsycopg2": psycopg2 is not None,
+                    "pgError": _PG_IMPORT_ERROR,
+                },
+            )
             return
 
         if parsed.path == "/api/providers":
