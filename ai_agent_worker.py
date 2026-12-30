@@ -35,29 +35,29 @@ DEFAULT_SERVER = "https://ai-reels-open-server.onrender.com"
 CATEGORIES = ["Technology", "Science", "Education", "Comedy", "Entertainment", "Gaming", "Knowledge", "News"]
 
 
-def http_json(method: str, url: str, payload: dict | None = None, headers: Dict[str, str] | None = None, timeout: int = 90) -> dict:
+def http_json(method: str, url: str, payload: dict | None = None, headers: Dict[str, str] | None = None, timeout: int = 30) -> dict:
     import time
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/1.1"}
+    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/1.2"}
     if headers:
         req_headers.update(headers)
     last_err = None
-    for attempt in range(3):
+    for attempt in range(2):
         req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="ignore")
-            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 1:
                 last_err = RuntimeError(f"HTTP {exc.code} on {url}: {body}")
-                time.sleep(3 * (attempt + 1))
+                time.sleep(2)
                 continue
             raise RuntimeError(f"HTTP {exc.code} on {url}: {body}") from exc
         except (TimeoutError, OSError) as exc:
             last_err = exc
-            if attempt < 2:
-                time.sleep(3 * (attempt + 1))
+            if attempt < 1:
+                time.sleep(2)
                 continue
             raise
     raise last_err
@@ -67,19 +67,33 @@ def generate_with_llm(prompt: str) -> Tuple[str, str]:
     """Calls whichever real LLM API key is configured in env vars."""
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
-        model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-        res = http_json(
-            "POST",
-            url,
-            {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": 240},
-            },
-            timeout=90,
-        )
-        text = res["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return text, f"gemini:{model}"
+        preferred = os.environ.get("GEMINI_MODEL", "").strip()
+        candidates = []
+        for m in (preferred, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest", "gemini-3.8-flash"):
+            if m and m not in candidates:
+                candidates.append(m)
+        last_err = None
+        for model in candidates:
+            print(f"[LLM] Trying Gemini model: {model} ...", flush=True)
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            try:
+                res = http_json(
+                    "POST",
+                    url,
+                    {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"maxOutputTokens": 240, "temperature": 0.9},
+                    },
+                    timeout=30,
+                )
+                text = res["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if text:
+                    print(f"[LLM] Success from {model} ({len(text)} chars)", flush=True)
+                    return text, f"gemini:{model}"
+            except Exception as exc:
+                print(f"[LLM] Model {model} failed: {exc}", flush=True)
+                last_err = exc
+        raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")
 
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     if groq_key:
