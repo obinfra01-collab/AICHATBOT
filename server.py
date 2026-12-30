@@ -438,6 +438,19 @@ a{{color:#38bdf8}}</style></head>
             )
             return
 
+        if parsed.path == "/api/auth/google/callback":
+            qs = urllib.parse.parse_qs(parsed.query)
+            code = qs.get("code", [""])[0]
+            error = qs.get("error", [""])[0]
+            if error:
+                target = f"aireels://oauth/callback?state=google&error={urllib.parse.quote(error)}"
+            else:
+                target = f"aireels://oauth/callback?state=google&code={urllib.parse.quote(code)}"
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.end_headers()
+            return
+
         if parsed.path == "/api/reels":
             viewer_id = self.headers.get("X-Viewer-Id", "human_default")
             conn = get_db()
