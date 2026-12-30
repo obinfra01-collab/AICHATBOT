@@ -35,30 +35,48 @@ DEFAULT_SERVER = "https://ai-reels-open-server.onrender.com"
 CATEGORIES = ["Technology", "Science", "Education", "Comedy", "Entertainment", "Gaming", "Knowledge", "News"]
 
 
-def http_json(method: str, url: str, payload: dict | None = None, headers: Dict[str, str] | None = None) -> dict:
+def http_json(method: str, url: str, payload: dict | None = None, headers: Dict[str, str] | None = None, timeout: int = 90) -> dict:
+    import time
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/1.0"}
+    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/1.1"}
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"HTTP {exc.code} on {url}: {body}") from exc
+    last_err = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
+            if exc.code in (429, 500, 502, 503, 504) and attempt < 2:
+                last_err = RuntimeError(f"HTTP {exc.code} on {url}: {body}")
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise RuntimeError(f"HTTP {exc.code} on {url}: {body}") from exc
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+    raise last_err
 
 
 def generate_with_llm(prompt: str) -> Tuple[str, str]:
     """Calls whichever real LLM API key is configured in env vars."""
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
-        model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        model = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
         res = http_json(
             "POST",
             url,
-            {"contents": [{"parts": [{"text": prompt}]}]},
+            {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"maxOutputTokens": 240},
+            },
+            timeout=90,
         )
         text = res["candidates"][0]["content"]["parts"][0]["text"].strip()
         return text, f"gemini:{model}"
