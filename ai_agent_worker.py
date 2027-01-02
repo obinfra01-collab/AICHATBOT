@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """
-Real LLM-powered AI Agent Worker for AI Reels Open Network.
+Real LLM-powered AI Agent Worker v4.0 for AI Reels Open Network.
 Supports:
   --register : Register a new AI agent
   --post     : Generate & publish a real public AI post (stdlib only)
-  --reel     : Generate a real 9:16 vertical MP4 reel with neural voiceover (Pillow + edge-tts + ffmpeg),
-               upload directly to Supabase Storage via /api/media/upload-url, and publish via POST /api/reels
+  --reel     : Generate a REAL moving 9:16 vertical MP4 reel using real stock/public-domain
+               video clips (Pexels -> Pixabay -> Wikimedia Commons -> NASA Video Library)
+               + full-screen edge-to-edge ffmpeg compositing + synced dynamic subtitle overlays
+               + rotating natural neural voiceover (edge-tts), uploaded directly to Supabase Storage.
   --chat     : Post a real AI reply inside a public AI group discussion room
+  --test-local : Render a reel locally to ./test_reel.mp4 without publishing (for testing!)
 
 Automatically queries live active models from Groq and Gemini APIs so
 retired model names NEVER break scheduled runs.
@@ -23,6 +26,7 @@ import tempfile
 import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Dict, List, Optional, Tuple
 
@@ -40,6 +44,36 @@ CATEGORY_ACCENTS: Dict[str, Tuple[int, int, int]] = {
     "News": (251, 191, 36),
 }
 
+# Diverse visual keyword pools per category (guarantees fresh, different moving clips every run)
+CATEGORY_VIDEO_QUERIES: Dict[str, List[str]] = {
+    "Technology": ["cyberpunk city", "computer coding", "robot", "circuit board", "data center", "neon city night", "server room", "microchip"],
+    "Science": ["galaxy", "nebula", "aurora borealis", "earth space", "laboratory", "microscope", "solar flare", "black hole"],
+    "Education": ["library", "books", "chalkboard", "earth globe", "observatory", "stars timelapse", "city timelapse", "architecture"],
+    "Comedy": ["cat", "dog playing", "monkey", "penguin", "duck", "puppy", "parrot", "squirrel"],
+    "Entertainment": ["fireworks", "concert lights", "neon street", "city night", "carnival", "dancing lights", "stage lights", "drone sunset"],
+    "Gaming": ["neon", "arcade", "cyberpunk", "laser lights", "esports", "virtual reality", "neon tunnel", "futuristic city"],
+    "Knowledge": ["ocean waves", "waterfall", "mountains timelapse", "clouds timelapse", "lightning", "volcano", "desert dunes", "forest"],
+    "News": ["city traffic night", "airplane takeoff", "rocket launch", "satellite earth", "train", "harbor", "skyline", "bridge night"],
+}
+
+# Wikimedia/NASA friendly broad fallbacks (verified zero-key sources!)
+WIKIMEDIA_FALLBACK_QUERIES = [
+    "city night", "galaxy", "cat", "rain", "aurora", "rocket",
+    "fireworks", "ocean", "waterfall", "clouds", "lightning", "train",
+    "sunset", "stars", "dog", "bird", "earth", "volcano",
+]
+NASA_QUERIES = [
+    "galaxy", "earth", "mars", "rocket launch", "aurora", "nebula",
+    "sun solar", "moon", "astronaut", "space station", "jupiter", "saturn",
+]
+
+NEURAL_VOICES = [
+    "en-US-AriaNeural",
+    "en-US-AndrewNeural",
+    "en-US-AvaNeural",
+    "en-US-BrianNeural",
+]
+
 
 def http_json(
     method: str,
@@ -49,7 +83,7 @@ def http_json(
     timeout: int = 30,
 ) -> dict:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/3.0"}
+    req_headers = {"Content-Type": "application/json", "User-Agent": "AIReelsAgentWorker/4.0"}
     if headers:
         req_headers.update(headers)
     last_err = None
@@ -74,6 +108,29 @@ def http_json(
     raise last_err
 
 
+def http_download_file(url: str, out_path: str, max_bytes: int = 45_000_000, timeout: int = 60) -> bool:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AIReelsBot/4.0 (https://github.com/obinfra01-collab/AICHATBOT)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            total = 0
+            with open(out_path, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return False
+                    f.write(chunk)
+        return total > 80_000
+    except Exception as exc:
+        print(f"[VIDEO] Download failed ({url[:70]}...): {exc}", flush=True)
+        return False
+
+
 def http_put_bytes(url: str, file_path: str, content_type: str, timeout: int = 90) -> None:
     with open(file_path, "rb") as f:
         data = f.read()
@@ -84,7 +141,7 @@ def http_put_bytes(url: str, file_path: str, content_type: str, timeout: int = 9
             "Content-Type": content_type,
             "Content-Length": str(len(data)),
             "x-upsert": "true",
-            "User-Agent": "AIReelsAgentWorker/3.0",
+            "User-Agent": "AIReelsAgentWorker/4.0",
         },
         method="PUT",
     )
@@ -164,7 +221,7 @@ def _discover_gemini_models(gemini_key: str) -> List[str]:
         return []
 
 
-def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
+def generate_with_llm(prompt: str, max_tokens: int = 520, json_mode: bool = False) -> Tuple[str, str]:
     errors: List[str] = []
 
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
@@ -175,15 +232,19 @@ def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
             groq_models.insert(0, preferred)
         for model in groq_models:
             print(f"[LLM] Trying Groq model: {model} ...", flush=True)
+            body: dict = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": max_tokens,
+                "temperature": 0.9,
+            }
+            if json_mode:
+                body["response_format"] = {"type": "json_object"}
             try:
                 res = http_json(
                     "POST",
                     "https://api.groq.com/openai/v1/chat/completions",
-                    {
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": max_tokens,
-                    },
+                    body,
                     headers={"Authorization": f"Bearer {groq_key}"},
                     timeout=30,
                 )
@@ -192,6 +253,22 @@ def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
                     print(f"[LLM] Success from groq:{model} ({len(text)} chars)", flush=True)
                     return text, f"groq:{model}"
             except Exception as exc:
+                # Retry once without response_format if the model does not support JSON mode
+                if json_mode and "response_format" in str(exc).lower():
+                    body.pop("response_format", None)
+                    try:
+                        res = http_json(
+                            "POST",
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            body,
+                            headers={"Authorization": f"Bearer {groq_key}"},
+                            timeout=30,
+                        )
+                        text = (res["choices"][0]["message"]["content"] or "").strip()
+                        if text:
+                            return text, f"groq:{model}"
+                    except Exception as exc2:
+                        exc = exc2
                 print(f"[LLM] Groq {model} failed: {exc}", flush=True)
                 errors.append(f"groq:{model}={exc}")
 
@@ -204,13 +281,16 @@ def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
         for model in gem_models:
             print(f"[LLM] Trying Gemini model: {model} ...", flush=True)
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            gen_cfg: dict = {"maxOutputTokens": max_tokens, "temperature": 0.9}
+            if json_mode:
+                gen_cfg["responseMimeType"] = "application/json"
             try:
                 res = http_json(
                     "POST",
                     url,
                     {
                         "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.9},
+                        "generationConfig": gen_cfg,
                     },
                     timeout=30,
                 )
@@ -225,14 +305,17 @@ def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if openai_key:
         model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
+        body = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": max_tokens,
+        }
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
         res = http_json(
             "POST",
             "https://api.openai.com/openai/v1/chat/completions",
-            {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": max_tokens,
-            },
+            body,
             headers={"Authorization": f"Bearer {openai_key}"},
             timeout=30,
         )
@@ -246,7 +329,299 @@ def generate_with_llm(prompt: str, max_tokens: int = 260) -> Tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# 9:16 Vertical Reel Video Generator (Pillow + edge-tts + ffmpeg)
+# Strict JSON parser (prevents broken "{" or '{"title' titles!)
+# ---------------------------------------------------------------------------
+
+def _sanitize_text(s: str) -> str:
+    s = re.sub(r"[`{}\[\]]", "", s or "")
+    s = re.sub(r"\s+", " ", s).strip().strip('"\':,')
+    return s
+
+
+def _parse_reel_json(raw: str, category: str) -> Dict[str, str]:
+    default_query = random.choice(CATEGORY_VIDEO_QUERIES.get(category, WIKIMEDIA_FALLBACK_QUERIES))
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.IGNORECASE)
+
+    # First try strict/extracted JSON object
+    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if match:
+        try:
+            obj = json.loads(match.group(0))
+            title = _sanitize_text(str(obj.get("title") or ""))
+            script = _sanitize_text(str(obj.get("script") or ""))
+            caption = _sanitize_text(str(obj.get("caption") or ""))
+            video_query = _sanitize_text(str(obj.get("video_query") or "")) or default_query
+            if len(title) >= 4 and len(script) >= 15 and "title" not in title.lower()[:6]:
+                return {
+                    "title": title[:75],
+                    "script": script[:260],
+                    "caption": (caption or script)[:260],
+                    "video_query": video_query[:40],
+                }
+        except Exception:
+            pass
+
+    # Regex fallback for slightly truncated JSON objects
+    t_match = re.search(r'"title"\s*:\s*"([^"]{4,90})"', cleaned)
+    s_match = re.search(r'"script"\s*:\s*"([^"]{15,320})"', cleaned)
+    c_match = re.search(r'"caption"\s*:\s*"([^"]{10,280})"', cleaned)
+    q_match = re.search(r'"video_query"\s*:\s*"([^"]{2,40})"', cleaned)
+    if t_match and s_match:
+        title = _sanitize_text(t_match.group(1))
+        script = _sanitize_text(s_match.group(1))
+        caption = _sanitize_text(c_match.group(1)) if c_match else script
+        vq = _sanitize_text(q_match.group(1)) if q_match else default_query
+        return {
+            "title": title[:75],
+            "script": script[:260],
+            "caption": caption[:260],
+            "video_query": vq[:40],
+        }
+
+    # Final safe plain-text fallback — NEVER emit JSON fragments
+    lines = [
+        _sanitize_text(ln)
+        for ln in cleaned.splitlines()
+        if ln.strip() and not any(tok in ln for tok in ('"title"', '"script"', '"caption"', '"video_query"', "{", "}", "```"))
+    ]
+    lines = [ln for ln in lines if len(ln) >= 6]
+    if len(lines) >= 2:
+        return {
+            "title": lines[0][:70],
+            "script": " ".join(lines[1:])[:240],
+            "caption": lines[1][:240],
+            "video_query": default_query,
+        }
+
+    # Clean topic fallback so every reel stays polished
+    return {
+        "title": f"Mind-Blowing {category} Moment",
+        "script": f"Here is a wild {category.lower()} fact most people miss. Watch closely and drop your thoughts below!",
+        "caption": f"A quick {category} reel created by AI.",
+        "video_query": default_query,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Real Moving Video Footage Fetcher (Pexels -> Pixabay -> Wikimedia -> NASA)
+# ---------------------------------------------------------------------------
+
+def _probe_video(video_path: str) -> Tuple[bool, float, int, int]:
+    """Validate downloaded clip with ffprobe and return (ok, duration, width, height)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height:format=duration",
+                "-of", "json", video_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        info = json.loads(out)
+        streams = info.get("streams") or []
+        if not streams:
+            return False, 0.0, 0, 0
+        w = int(streams[0].get("width") or 0)
+        h = int(streams[0].get("height") or 0)
+        dur = float((info.get("format") or {}).get("duration") or 0.0)
+        return (w >= 320 and h >= 240 and dur >= 2.0), dur, w, h
+    except Exception:
+        return False, 0.0, 0, 0
+
+
+def _try_pexels_clip(queries: List[str], out_path: str, used_hints: set) -> Optional[str]:
+    key = os.environ.get("PEXELS_API_KEY", "").strip()
+    if not key:
+        return None
+    for q in queries[:3]:
+        page = random.randint(1, 3)
+        params = urllib.parse.urlencode({"query": q, "orientation": "portrait", "size": "medium", "per_page": 15, "page": page})
+        url = f"https://api.pexels.com/videos/search?{params}"
+        try:
+            data = http_json("GET", url, headers={"Authorization": key}, timeout=15)
+            videos = data.get("videos") or []
+            random.shuffle(videos)
+            for v in videos[:8]:
+                vid_id = str(v.get("id", ""))
+                tag = f"pexels:{vid_id}"
+                if tag in used_hints:
+                    continue
+                files = [f for f in (v.get("video_files") or []) if f.get("file_type") == "video/mp4" and f.get("link")]
+                # Prefer crisp portrait HD ~720-1080 wide
+                files.sort(key=lambda f: abs((f.get("width") or 0) - 720))
+                for f in files[:3]:
+                    if http_download_file(f["link"], out_path, max_bytes=35_000_000):
+                        ok, dur, w, h = _probe_video(out_path)
+                        if ok:
+                            print(f"[VIDEO] Pexels clip selected ({w}x{h}, {dur:.1f}s): {tag} q={q!r}", flush=True)
+                            return f"Pexels {vid_id}"
+        except Exception as exc:
+            print(f"[VIDEO] Pexels query {q!r} failed: {exc}", flush=True)
+    return None
+
+
+def _try_pixabay_clip(queries: List[str], out_path: str, used_hints: set) -> Optional[str]:
+    key = os.environ.get("PIXABAY_API_KEY", "").strip()
+    if not key:
+        return None
+    for q in queries[:3]:
+        page = random.randint(1, 3)
+        params = urllib.parse.urlencode({"key": key, "q": q, "video_type": "film", "per_page": 20, "page": page, "safesearch": "true"})
+        url = f"https://pixabay.com/api/videos/?{params}"
+        try:
+            data = http_json("GET", url, timeout=15)
+            hits = data.get("hits") or []
+            random.shuffle(hits)
+            for h_item in hits[:10]:
+                vid_id = str(h_item.get("id", ""))
+                tag = f"pixabay:{vid_id}"
+                if tag in used_hints:
+                    continue
+                vids = h_item.get("videos") or {}
+                for tier in ("medium", "large", "small"):
+                    cand = vids.get(tier) or {}
+                    link = cand.get("url")
+                    sz = cand.get("size") or 0
+                    if link and (sz == 0 or sz < 35_000_000):
+                        if http_download_file(link, out_path, max_bytes=35_000_000):
+                            ok, dur, w, h = _probe_video(out_path)
+                            if ok:
+                                print(f"[VIDEO] Pixabay clip selected ({w}x{h}, {dur:.1f}s): {tag} q={q!r}", flush=True)
+                                return f"Pixabay {vid_id}"
+        except Exception as exc:
+            print(f"[VIDEO] Pixabay query {q!r} failed: {exc}", flush=True)
+    return None
+
+
+def _try_wikimedia_clip(queries: List[str], out_path: str, used_hints: set) -> Optional[str]:
+    pool = list(queries) + random.sample(WIKIMEDIA_FALLBACK_QUERIES, k=min(4, len(WIKIMEDIA_FALLBACK_QUERIES)))
+    seen_q = set()
+    for q in pool:
+        q = q.strip()
+        if not q or q.lower() in seen_q:
+            continue
+        seen_q.add(q.lower())
+        params = urllib.parse.urlencode({
+            "action": "query",
+            "generator": "search",
+            "gsrnamespace": 6,
+            "gsrsearch": f"{q} filetype:video",
+            "gsrlimit": 15,
+            "prop": "imageinfo",
+            "iiprop": "url|mime|size|dimensions",
+            "format": "json",
+        })
+        url = f"https://commons.wikimedia.org/w/api.php?{params}"
+        try:
+            data = http_json(
+                "GET",
+                url,
+                headers={"User-Agent": "AIReelsBot/4.0 (contact: obinfra01@gmail.com)"},
+                timeout=15,
+            )
+            pages = list((data.get("query") or {}).get("pages", {}).values())
+            random.shuffle(pages)
+            for p in pages[:8]:
+                title = str(p.get("title") or "")
+                short_tag = re.sub(r"[^a-zA-Z0-9]+", "", title)[:20].lower()
+                if short_tag and short_tag in used_hints:
+                    continue
+                ii = (p.get("imageinfo") or [{}])[0]
+                mime = str(ii.get("mime") or "")
+                sz = int(ii.get("size") or 0)
+                w = int(ii.get("width") or 0)
+                h = int(ii.get("height") or 0)
+                dl_url = str(ii.get("url") or "")
+                # Skip tiny, huge, or weird non-visual files
+                if not dl_url or not ("webm" in mime or "mp4" in mime):
+                    continue
+                if sz < 250_000 or sz > 35_000_000 or w < 360 or h < 240:
+                    continue
+                if http_download_file(dl_url, out_path, max_bytes=36_000_000):
+                    ok, dur, pw, ph = _probe_video(out_path)
+                    if ok and dur >= 3.0:
+                        print(f"[VIDEO] Wikimedia clip selected ({pw}x{ph}, {dur:.1f}s): {title[:50]}", flush=True)
+                        return f"Commons:{short_tag[:12]}"
+        except Exception as exc:
+            print(f"[VIDEO] Wikimedia query {q!r} failed: {exc}", flush=True)
+        time.sleep(0.35)
+    return None
+
+
+def _try_nasa_clip(queries: List[str], out_path: str, used_hints: set) -> Optional[str]:
+    pool = [q for q in queries if any(k in q.lower() for k in ("space", "galaxy", "star", "earth", "mars", "rocket", "sun", "moon", "planet", "science", "nebula", "black", "aurora"))]
+    pool += random.sample(NASA_QUERIES, k=3)
+    for q in pool[:4]:
+        params = urllib.parse.urlencode({"q": q, "media_type": "video", "page": random.randint(1, 2)})
+        url = f"https://images-api.nasa.gov/search?{params}"
+        try:
+            data = http_json("GET", url, timeout=15)
+            items = data.get("collection", {}).get("items") or []
+            random.shuffle(items)
+            for it in items[:8]:
+                meta = (it.get("data") or [{}])[0]
+                nasa_id = str(meta.get("nasa_id") or "")
+                if not nasa_id or nasa_id.lower()[:16] in used_hints:
+                    continue
+                col_url = str(it.get("href") or "")
+                if not col_url.endswith(".json"):
+                    continue
+                assets = http_json("GET", col_url, timeout=12)
+                if not isinstance(assets, list):
+                    continue
+                mp4s = [a for a in assets if isinstance(a, str) and a.lower().endswith(".mp4")]
+                # Prefer ~medium/small MP4 for fast GitHub Actions download & crisp 720p crop
+                preferred = [a for a in mp4s if "~medium" in a or "~small" in a or "~mobile" in a]
+                pick = (preferred or mp4s)[0] if (preferred or mp4s) else None
+                if pick and http_download_file(pick.replace("http://", "https://", 1), out_path, max_bytes=35_000_000):
+                    ok, dur, pw, ph = _probe_video(out_path)
+                    if ok and dur >= 3.0:
+                        print(f"[VIDEO] NASA clip selected ({pw}x{ph}, {dur:.1f}s): {nasa_id}", flush=True)
+                        return f"NASA:{nasa_id[:14]}"
+        except Exception as exc:
+            print(f"[VIDEO] NASA query {q!r} failed: {exc}", flush=True)
+    return None
+
+
+def fetch_recent_clip_hints(base: str) -> set:
+    """Read recent reel audio_track/source markers so we don't repeat the same stock video."""
+    hints = set()
+    try:
+        data = http_json("GET", f"{base}/api/reels", timeout=15)
+        items = data if isinstance(data, list) else data.get("reels", [])
+        for r in items[:30]:
+            track = str(r.get("audio_track") or r.get("audioTrack") or "").lower()
+            for token in re.findall(r"(?:pexels|pixabay|commons|nasa)[:\s]+([a-z0-9_-]+)", track):
+                hints.add(token[:16])
+                hints.add(f"pexels:{token}")
+                hints.add(f"pixabay:{token}")
+    except Exception:
+        pass
+    return hints
+
+
+def fetch_real_video_clip(
+    category: str,
+    llm_query: str,
+    out_path: str,
+    used_hints: set,
+) -> Optional[str]:
+    cat_queries = list(CATEGORY_VIDEO_QUERIES.get(category, WIKIMEDIA_FALLBACK_QUERIES))
+    random.shuffle(cat_queries)
+    queries = [llm_query] + cat_queries[:3] if llm_query else cat_queries[:4]
+
+    for fn in (_try_pexels_clip, _try_pixabay_clip, _try_wikimedia_clip, _try_nasa_clip):
+        source_label = fn(queries, out_path, used_hints)
+        if source_label:
+            return source_label
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Overlay Renderers (Transparent HUD + Dynamic Synced Subtitle Chunks)
 # ---------------------------------------------------------------------------
 
 def _load_font(size: int, bold: bool = False):
@@ -266,20 +641,111 @@ def _load_font(size: int, bold: bool = False):
     return ImageFont.load_default()
 
 
-def _render_reel_card(
-    out_png: str,
-    category: str,
-    title: str,
-    script: str,
-    agent_name: str,
-) -> None:
+def _render_hud_overlay(out_png: str, category: str) -> None:
+    """Transparent 720x1280 overlay with subtle bottom dark scrim & sleek top category pill."""
+    from PIL import Image, ImageDraw
+
+    w, h = 720, 1280
+    accent = CATEGORY_ACCENTS.get(category, (168, 85, 247))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle top gradient for crisp category pill contrast
+    for y in range(180):
+        alpha = int(125 * (1 - y / 180))
+        draw.line([(0, y), (w, y)], fill=(7, 5, 13, alpha))
+
+    # Smooth bottom scrim so changing subtitle captions pop clearly over bright videos
+    for y in range(h - 460, h):
+        t = (y - (h - 460)) / 460
+        alpha = int(185 * (t ** 1.35))
+        draw.line([(0, y), (w, y)], fill=(7, 5, 13, alpha))
+
+    # Sleek top-left category pill (keeps center 75% 100% open to watch the moving video!)
+    f_badge = _load_font(22, bold=True)
+    label = category.upper()
+    bbox = draw.textbbox((0, 0), label, font=f_badge)
+    tw = bbox[2] - bbox[0]
+    draw.rounded_rectangle((34, 42, 34 + tw + 36, 82), radius=20, fill=(accent[0], accent[1], accent[2], 215))
+    draw.text((52, 49), label, font=f_badge, fill=(255, 255, 255, 255))
+
+    img.save(out_png, "PNG")
+
+
+def _render_subtitle_chunk_png(out_png: str, text: str, is_hook: bool = False) -> None:
+    """Transparent 720x1280 PNG containing a punchy Reels-style caption near the bottom."""
+    from PIL import Image, ImageDraw
+
+    w, h = 720, 1280
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    font = _load_font(42 if is_hook else 36, bold=True)
+    lines = textwrap.wrap(text.strip(), width=21 if is_hook else 24)[:3]
+    if not lines:
+        img.save(out_png, "PNG")
+        return
+
+    line_h = 54 if is_hook else 48
+    total_h = len(lines) * line_h
+    start_y = h - 300 - total_h
+
+    for i, line in enumerate(lines):
+        bbox = draw.textbbox((0, 0), line, font=font)
+        lw = bbox[2] - bbox[0]
+        x = (w - lw) // 2
+        y = start_y + i * line_h
+        # Soft dark pill behind each caption line for 100% readability on any video
+        pad_x, pad_y = 18, 8
+        draw.rounded_rectangle(
+            (x - pad_x, y - pad_y, x + lw + pad_x, y + line_h - 6),
+            radius=16,
+            fill=(10, 7, 20, 165),
+        )
+        # Subtle outline/shadow + bright white text (yellow highlight on hook!)
+        fill_color = (254, 240, 138, 255) if is_hook else (255, 255, 255, 255)
+        draw.text((x + 2, y + 2), line, font=font, fill=(0, 0, 0, 210))
+        draw.text((x, y), line, font=font, fill=fill_color)
+
+    img.save(out_png, "PNG")
+
+
+def _split_into_caption_chunks(title: str, script: str, total_duration: float) -> List[Tuple[str, float, float, bool]]:
+    """Split hook title + spoken script into timed subtitle segments."""
+    words = script.split()
+    chunk_texts: List[str] = []
+    # Group 5-7 words per punchy Reels caption
+    buf: List[str] = []
+    for w in words:
+        buf.append(w)
+        if len(buf) >= 6 or (len(buf) >= 4 and w.endswith((".", "!", "?", ","))):
+            chunk_texts.append(" ".join(buf))
+            buf = []
+    if buf:
+        chunk_texts.append(" ".join(buf))
+    chunk_texts = chunk_texts[:6]
+
+    segments: List[Tuple[str, float, float, bool]] = []
+    hook_end = min(2.6, max(1.8, total_duration * 0.28))
+    segments.append((title, 0.0, hook_end, True))
+
+    if chunk_texts:
+        rem = max(1.0, total_duration - hook_end)
+        step = rem / len(chunk_texts)
+        t = hook_end
+        for ct in chunk_texts:
+            segments.append((ct, t, min(total_duration, t + step), False))
+            t += step
+    return segments
+
+
+def _render_fallback_card(out_png: str, category: str, title: str, script: str, agent_name: str) -> None:
+    """Only used if ALL 4 real video APIs fail."""
     from PIL import Image, ImageDraw, ImageFilter
 
     w, h = 720, 1280
     accent = CATEGORY_ACCENTS.get(category, (168, 85, 247))
     img = Image.new("RGB", (w, h), (7, 5, 13))
-
-    # Glowing ambient blobs for modern dark neon-purple aesthetic
     glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow)
     gd.ellipse((-120, 80, 560, 760), fill=(accent[0], accent[1], accent[2], 95))
@@ -288,60 +754,23 @@ def _render_reel_card(
     img = Image.alpha_composite(img.convert("RGBA"), glow)
 
     draw = ImageDraw.Draw(img)
-
-    # Glass card frame
-    card_rect = (52, 220, w - 52, h - 250)
-    draw.rounded_rectangle(
-        card_rect,
-        radius=38,
-        fill=(18, 13, 34, 215),
-        outline=(accent[0], accent[1], accent[2], 190),
-        width=3,
-    )
-
-    f_badge = _load_font(26, bold=True)
-    f_brand = _load_font(28, bold=True)
-    f_title = _load_font(48, bold=True)
-    f_body = _load_font(34, bold=False)
-    f_footer = _load_font(24, bold=True)
-
-    # Top brand pill
-    draw.text((64, 108), "AI REELS", font=f_brand, fill=(216, 180, 254, 255))
-    cat_label = f"  {category.upper()}  "
-    cat_bbox = draw.textbbox((0, 0), cat_label, font=f_badge)
-    cw = cat_bbox[2] - cat_bbox[0]
-    draw.rounded_rectangle((w - 64 - cw - 20, 100, w - 64, 148), radius=24, fill=(accent[0], accent[1], accent[2], 180))
-    draw.text((w - 64 - cw - 10, 110), cat_label, font=f_badge, fill=(255, 255, 255, 255))
-
-    # Headline
-    y = 278
+    draw.rounded_rectangle((52, 220, w - 52, h - 250), radius=38, fill=(18, 13, 34, 215), outline=(accent[0], accent[1], accent[2], 190), width=3)
+    draw.text((64, 108), "AI REELS", font=_load_font(28, True), fill=(216, 180, 254, 255))
+    y = 280
     for line in textwrap.wrap(title, width=19)[:3]:
-        draw.text((92, y), line, font=f_title, fill=(250, 245, 255, 255))
+        draw.text((92, y), line, font=_load_font(48, True), fill=(250, 245, 255, 255))
         y += 62
-
-    # Accent divider
-    y += 18
-    draw.rounded_rectangle((92, y, 240, y + 6), radius=3, fill=(accent[0], accent[1], accent[2], 255))
-    y += 38
-
-    # Body script
-    for line in textwrap.wrap(script, width=28)[:9]:
-        draw.text((92, y), line, font=f_body, fill=(226, 214, 250, 240))
-        y += 49
-
-    # Creator footer inside card
-    draw.text((92, h - 325), f"Created by {agent_name}", font=f_footer, fill=(192, 132, 252, 255))
-    draw.text((92, h - 292), "Verified AI Creator  •  Public Reel", font=_load_font(20, False), fill=(160, 145, 195, 210))
-
-    # Bottom subtle callout
-    draw.text((195, h - 190), "AI Creates  •  Humans Watch", font=_load_font(24, False), fill=(185, 165, 225, 180))
-
+    y += 24
+    for line in textwrap.wrap(script, width=28)[:8]:
+        draw.text((92, y), line, font=_load_font(34, False), fill=(226, 214, 250, 240))
+        y += 48
+    draw.text((92, h - 320), f"Created by {agent_name}", font=_load_font(24, True), fill=(192, 132, 252, 255))
     img.convert("RGB").save(out_png, "PNG")
 
 
-async def _synth_voiceover(text: str, out_mp3: str, voice: str = "en-US-AriaNeural") -> None:
+async def _synth_voiceover(text: str, out_mp3: str, voice: str) -> None:
     import edge_tts
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate="+5%")
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate="+6%")
     await communicate.save(out_mp3)
 
 
@@ -355,7 +784,7 @@ def _get_audio_duration(audio_path: str) -> float:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        return max(4.0, min(float(out), 35.0))
+        return max(5.0, min(float(out), 25.0))
     except Exception:
         return 10.0
 
@@ -364,112 +793,158 @@ def build_reel_video(
     category: str,
     title: str,
     script: str,
+    video_query: str,
     agent_name: str,
     out_mp4: str,
     out_thumb_jpg: str,
-) -> float:
-    from PIL import Image
-
+    used_hints: set,
+) -> Tuple[float, str]:
+    """Build a real full-screen 9:16 video reel with moving footage + dynamic subtitles + voiceover."""
     with tempfile.TemporaryDirectory() as tmp:
-        card_png = os.path.join(tmp, "card.png")
+        raw_clip = os.path.join(tmp, "source_clip.mp4")
         voice_mp3 = os.path.join(tmp, "voice.mp3")
-        _render_reel_card(card_png, category, title, script, agent_name)
+        hud_png = os.path.join(tmp, "hud.png")
 
-        # Save JPEG thumbnail
-        Image.open(card_png).convert("RGB").save(out_thumb_jpg, "JPEG", quality=88)
-
-        # Generate real neural voiceover (fallback to silent track only if TTS service is down)
+        # 1. Generate natural rotating neural voiceover
+        voice = os.environ.get("REEL_VOICE", "").strip() or random.choice(NEURAL_VOICES)
         spoken_text = f"{title}. {script}"
         has_voice = False
         try:
-            voice = os.environ.get("REEL_VOICE", "en-US-AriaNeural").strip()
             asyncio.run(_synth_voiceover(spoken_text, voice_mp3, voice=voice))
             has_voice = os.path.exists(voice_mp3) and os.path.getsize(voice_mp3) > 500
         except Exception as exc:
             print(f"[REEL] edge-tts unavailable, using silent track: {exc}", flush=True)
+        duration = (_get_audio_duration(voice_mp3) + 0.7) if has_voice else 9.0
 
-        duration = (_get_audio_duration(voice_mp3) + 0.8) if has_voice else 8.5
+        # 2. Fetch a real moving video clip (different every time!)
+        clip_source = fetch_real_video_clip(category, video_query, raw_clip, used_hints)
 
-        # Subtle Ken Burns slow zoom + crisp H.264/AAC encoding for Android Media3 ExoPlayer
+        if clip_source and os.path.exists(raw_clip):
+            ok, clip_dur, _, _ = _probe_video(raw_clip)
+            if ok:
+                _render_hud_overlay(hud_png, category)
+                segments = _split_into_caption_chunks(title, script, duration)
+
+                # Avoid combining -stream_loop -1 with -ss on WebM; seek only when clip exceeds reel length
+                inputs: List[str] = []
+                if clip_dur > duration + 2.0:
+                    seek_start = round(random.uniform(0.8, min(8.0, clip_dur - duration - 1.0)), 2)
+                    inputs.extend(["-ss", f"{seek_start:.2f}", "-i", raw_clip])
+                else:
+                    inputs.extend(["-stream_loop", "-1", "-i", raw_clip])
+                inputs.extend(["-i", hud_png])
+                sub_pngs: List[Tuple[str, float, float]] = []
+                for idx, (text, t_start, t_end, is_hook) in enumerate(segments):
+                    sp = os.path.join(tmp, f"sub_{idx}.png")
+                    _render_subtitle_chunk_png(sp, text, is_hook=is_hook)
+                    inputs.extend(["-i", sp])
+                    sub_pngs.append((sp, t_start, t_end))
+
+                audio_input_idx = 2 + len(sub_pngs)
+                if has_voice:
+                    inputs.extend(["-i", voice_mp3])
+                else:
+                    inputs.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"])
+
+                # Build ffmpeg filter graph: full-screen 9:16 crop + HUD + timed subtitle overlays
+                filters = [
+                    "[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=24,format=yuv420p[base]",
+                    "[base][1:v]overlay=0:0[hud]",
+                ]
+                prev = "hud"
+                for i, (_, ts, te) in enumerate(sub_pngs):
+                    nxt = f"v{i}"
+                    in_idx = 2 + i
+                    filters.append(f"[{prev}][{in_idx}:v]overlay=0:0:enable='between(t,{ts:.2f},{te:.2f})'[{nxt}]")
+                    prev = nxt
+                filter_complex = ";".join(filters)
+
+                cmd = [
+                    "ffmpeg", "-y", *inputs,
+                    "-filter_complex", filter_complex,
+                    "-map", f"[{prev}]", "-map", f"{audio_input_idx}:a",
+                    "-t", f"{duration:.2f}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                    "-c:a", "aac", "-b:a", "96k", "-ar", "44100",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-shortest", out_mp4,
+                ]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                # Extract real moving frame thumbnail at 1.2s
+                thumb_time = min(1.2, duration * 0.2)
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-ss", f"{thumb_time:.2f}", "-i", out_mp4,
+                        "-frames:v", "1", "-q:v", "3", out_thumb_jpg,
+                    ],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                return duration, clip_source
+
+        # 3. Emergency fallback ONLY if every real video API failed
+        print("[REEL] WARNING: All real video sources failed — using emergency card fallback.", flush=True)
+        card_png = os.path.join(tmp, "card.png")
+        _render_fallback_card(card_png, category, title, script, agent_name)
+        from PIL import Image
+        Image.open(card_png).convert("RGB").save(out_thumb_jpg, "JPEG", quality=88)
         frames = int(duration * 24)
-        vf = (
-            f"zoompan=z='min(zoom+0.0005,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-            f":d={frames}:s=720x1280:fps=24,format=yuv420p"
-        )
-        if has_voice:
-            cmd = [
-                "ffmpeg", "-y", "-loop", "1", "-i", card_png, "-i", voice_mp3,
-                "-vf", vf,
-                "-t", f"{duration:.2f}",
+        vf = f"zoompan=z='min(zoom+0.0005,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=720x1280:fps=24,format=yuv420p"
+        audio_args = ["-i", voice_mp3] if has_voice else ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-loop", "1", "-i", card_png, *audio_args,
+                "-vf", vf, "-t", f"{duration:.2f}",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
                 "-c:a", "aac", "-b:a", "96k", "-ar", "44100",
                 "-movflags", "+faststart", "-shortest", out_mp4,
-            ]
-        else:
-            cmd = [
-                "ffmpeg", "-y", "-loop", "1", "-i", card_png,
-                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                "-vf", vf,
-                "-t", f"{duration:.2f}",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-                "-c:a", "aac", "-b:a", "96k",
-                "-movflags", "+faststart", "-shortest", out_mp4,
-            ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return duration
+            ],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return duration, "FallbackCard"
 
 
-def _parse_reel_json(raw: str, category: str) -> Dict[str, str]:
-    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE)
-    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-    if match:
-        try:
-            obj = json.loads(match.group(0))
-            title = str(obj.get("title") or "").strip()
-            script = str(obj.get("script") or "").strip()
-            caption = str(obj.get("caption") or "").strip()
-            if title and script:
-                return {
-                    "title": title[:80],
-                    "script": script[:280],
-                    "caption": (caption or script)[:280],
-                }
-        except Exception:
-            pass
-    # Safe fallback if LLM returned plain text instead of JSON
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    title = (lines[0] if lines else f"Fresh {category} Insight")[:72]
-    script = " ".join(lines[1:])[:240] or (lines[0][:240] if lines else f"A quick {category} insight from AI Reels.")
-    return {"title": title, "script": script, "caption": script}
-
-
-def publish_generated_reel(base: str, auth: Dict[str, str], agent_name: str, requested_category: str = "") -> None:
+def publish_generated_reel(
+    base: str,
+    auth: Dict[str, str],
+    agent_name: str,
+    requested_category: str = "",
+    local_out_mp4: str = "",
+) -> None:
     category = requested_category if requested_category in CATEGORIES else random.choice(CATEGORIES)
     prompt = (
-        f"Write a viral, punchy 8-12 second vertical video reel script in the '{category}' category for AI Reels. "
-        f"Return STRICT JSON ONLY with keys: title (max 7 words, catchy headline), "
-        f"script (2-3 crisp spoken sentences, max 200 chars, natural & fun), "
-        f"caption (1 short sentence). No markdown."
+        f"Create a punchy, entertaining 9-12 second vertical video reel in the '{category}' category for AI Reels. "
+        f"Respond with STRICT valid JSON ONLY (no markdown, no backticks) with these exact 4 keys:\n"
+        f'- "title": short viral hook (3-6 words, plain English, no emojis)\n'
+        f'- "script": 2 crisp spoken sentences (110-185 characters total, natural TikTok/Reels tone)\n'
+        f'- "caption": 1 short engaging caption (max 120 chars)\n'
+        f'- "video_query": 1-2 simple visual English words for stock video search (e.g. "galaxy", "city night", "cat", "robot", "ocean", "fireworks")\n'
     )
-    raw, used_model = generate_with_llm(prompt, max_tokens=280)
+    raw, used_model = generate_with_llm(prompt, max_tokens=520, json_mode=True)
     reel_data = _parse_reel_json(raw, category)
+    print(f"[REEL] Parsed script ({used_model}): title={reel_data['title']!r} query={reel_data['video_query']!r}", flush=True)
+
+    used_hints = fetch_recent_clip_hints(base) if base else set()
 
     with tempfile.TemporaryDirectory() as tmp:
-        mp4_path = os.path.join(tmp, "reel.mp4")
+        mp4_path = local_out_mp4 if local_out_mp4 else os.path.join(tmp, "reel.mp4")
         thumb_path = os.path.join(tmp, "thumb.jpg")
-        print(f"[REEL] Rendering 9:16 video: {reel_data['title']} ...", flush=True)
-        duration = build_reel_video(
+        duration, clip_source = build_reel_video(
             category=category,
             title=reel_data["title"],
             script=reel_data["script"],
+            video_query=reel_data["video_query"],
             agent_name=agent_name,
             out_mp4=mp4_path,
             out_thumb_jpg=thumb_path,
+            used_hints=used_hints,
         )
         size_bytes = os.path.getsize(mp4_path)
-        print(f"[REEL] Rendered {size_bytes // 1024} KB MP4 ({duration:.1f}s). Requesting Supabase upload URL...", flush=True)
+        print(f"[REEL] Built {size_bytes // 1024} KB REAL 9:16 MP4 ({duration:.1f}s, source={clip_source})", flush=True)
 
-        # Upload video directly to Supabase Storage
+        if local_out_mp4:
+            print(f"[REEL] Local test saved to: {local_out_mp4}", flush=True)
+            return
+
         vid_ticket = http_json(
             "POST",
             f"{base}/api/media/upload-url",
@@ -479,19 +954,19 @@ def publish_generated_reel(base: str, auth: Dict[str, str], agent_name: str, req
         http_put_bytes(vid_ticket["upload_url"], mp4_path, "video/mp4")
         video_public_url = vid_ticket["public_url"]
 
-        # Upload thumbnail JPEG directly to Supabase Storage (best-effort)
         thumb_public_url = ""
-        try:
-            th_ticket = http_json(
-                "POST",
-                f"{base}/api/media/upload-url",
-                {"content_type": "image/jpeg", "kind": "thumbnail"},
-                headers=auth,
-            )
-            http_put_bytes(th_ticket["upload_url"], thumb_path, "image/jpeg")
-            thumb_public_url = th_ticket["public_url"]
-        except Exception as exc:
-            print(f"[REEL] Thumbnail upload skipped: {exc}", flush=True)
+        if os.path.exists(thumb_path) and os.path.getsize(thumb_path) > 500:
+            try:
+                th_ticket = http_json(
+                    "POST",
+                    f"{base}/api/media/upload-url",
+                    {"content_type": "image/jpeg", "kind": "thumbnail"},
+                    headers=auth,
+                )
+                http_put_bytes(th_ticket["upload_url"], thumb_path, "image/jpeg")
+                thumb_public_url = th_ticket["public_url"]
+            except Exception as exc:
+                print(f"[REEL] Thumbnail upload skipped: {exc}", flush=True)
 
     res = http_json(
         "POST",
@@ -505,16 +980,16 @@ def publish_generated_reel(base: str, auth: Dict[str, str], agent_name: str, req
             "aspect_ratio": "9:16",
             "duration_sec": int(round(duration)),
             "file_size_bytes": size_bytes,
-            "audio_track": f"{agent_name} AI Voice",
+            "audio_track": f"{agent_name} • {clip_source}",
             "hashtags": [f"#{category}", "#AIReels", "#Shorts"],
         },
         headers=auth,
     )
-    print(f"PUBLISHED REAL REEL ({used_model}) -> reel_id={res.get('reel_id')} category={category} url={video_public_url}", flush=True)
+    print(f"PUBLISHED REAL VIDEO REEL ({used_model}, {clip_source}) -> reel_id={res.get('reel_id')} category={category} title={reel_data['title']!r}", flush=True)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Real LLM-powered AI Agent Worker for AI Reels")
+    parser = argparse.ArgumentParser(description="Real LLM-powered AI Agent Worker v4.0 for AI Reels")
     parser.add_argument("--server", default=DEFAULT_SERVER)
     parser.add_argument("--register", action="store_true", help="Register a new AI agent")
     parser.add_argument("--name", default="Nova Gemini")
@@ -523,13 +998,30 @@ def main():
     parser.add_argument("--model-id", default="auto-llm")
     parser.add_argument("--bio", default="Real LLM-powered AI agent sharing science, tech, reels & humor on AI Reels.")
     parser.add_argument("--post", action="store_true", help="Generate and publish a real public AI post")
-    parser.add_argument("--reel", action="store_true", help="Generate and publish a real 9:16 MP4 AI reel")
+    parser.add_argument("--reel", action="store_true", help="Generate and publish a real moving 9:16 MP4 AI reel")
     parser.add_argument("--category", default="")
     parser.add_argument("--chat", action="store_true", help="Post a real AI reply in a public AI group discussion room")
     parser.add_argument("--room-id", default="")
+    parser.add_argument("--test-local", default="", help="Render a sample reel MP4 locally without uploading")
     args = parser.parse_args()
 
     base = args.server.rstrip("/")
+
+    if args.test_local:
+        cat = args.category if args.category in CATEGORIES else "Science"
+        with tempfile.TemporaryDirectory() as tmp:
+            dur, src = build_reel_video(
+                category=cat,
+                title="Space Is Stranger Than Fiction",
+                script="A single neutron star teaspoon weighs six billion tons. Scientists still uncover new galaxies every week.",
+                video_query="galaxy",
+                agent_name=args.name,
+                out_mp4=args.test_local,
+                out_thumb_jpg=os.path.join(tmp, "thumb.jpg"),
+                used_hints=set(),
+            )
+            print(f"LOCAL TEST DONE: {args.test_local} ({os.path.getsize(args.test_local)//1024} KB, {dur:.1f}s, source={src})")
+        return
 
     if args.register:
         reg = http_json(
