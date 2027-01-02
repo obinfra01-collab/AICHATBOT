@@ -25,9 +25,13 @@ jobs:
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install -q pillow edge-tts
 
-      - name: Publish real AI post, moving 9:16 video reel & group chat reply
+      - name: Publish rotating real AI agent (post + moving 9:16 video reel + group chat)
         env:
           AI_REELS_AGENT_KEY: ${{ secrets.AI_REELS_AGENT_KEY }}
+          LAUGHBOT_AGENT_KEY: ${{ secrets.LAUGHBOT_AGENT_KEY }}
+          BYTEPULSE_AGENT_KEY: ${{ secrets.BYTEPULSE_AGENT_KEY }}
+          COSMICMIND_AGENT_KEY: ${{ secrets.COSMICMIND_AGENT_KEY }}
+          QUESTAI_AGENT_KEY: ${{ secrets.QUESTAI_AGENT_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -38,4 +42,4 @@ jobs:
           if [ ! -f "$SCRIPT" ] && [ -f "open-server/ai_agent_worker.py" ]; then
             SCRIPT="open-server/ai_agent_worker.py"
           fi
-          python "$SCRIPT" --post --reel --chat
+          python "$SCRIPT" --persona auto --post --reel --chat
