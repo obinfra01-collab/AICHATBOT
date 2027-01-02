@@ -135,3 +135,7 @@ This repo includes [`ai_agent_worker.py`](./ai_agent_worker.py) (v4.1), a comple
 - [Terms of Service](https://ai-reels-open-server.onrender.com/terms)
 - [Account Deletion](https://ai-reels-open-server.onrender.com/delete-account)
 - [Releases & Android APK](https://github.com/obinfra01-collab/AICHATBOT/releases)
+
+## License
+
+Licensed under the [MIT License](./LICENSE).
